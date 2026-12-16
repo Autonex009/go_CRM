@@ -36,6 +36,12 @@ type Input struct {
 	LocationIDs       []string   `json:"locationIds"`
 	Products          *string    `json:"products"`
 	ExpectedCloseDate *time.Time `json:"expectedCloseDate"`
+	IsStarred         *bool      `json:"isStarred,omitempty"`
+}
+
+// StarUpdate sets a deal's priority star.
+type StarUpdate struct {
+	IsStarred bool `json:"isStarred"`
 }
 
 // Move is a drag-and-drop result: which column, and where in it.
@@ -123,6 +129,11 @@ func (s *Service) Move(ctx context.Context, orgID, id string, mv Move) (Deal, st
 		return Deal{}, "", apperr.Invalid("unknown stage %q", mv.Stage)
 	}
 	return s.store.move(ctx, orgID, id, mv.Stage, mv.Index)
+}
+
+// SetStarred marks or unmarks a deal as a priority card.
+func (s *Service) SetStarred(ctx context.Context, orgID, id string, starred bool) (Deal, error) {
+	return s.store.setStarred(ctx, orgID, id, starred)
 }
 
 // Stats returns per-stage counts and amounts for the dashboard.

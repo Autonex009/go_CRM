@@ -54,6 +54,7 @@ type Deal struct {
 	LocationIDs       []string   `json:"locationIds"`
 	Products          *string    `json:"products"`
 	ExpectedCloseDate *time.Time `json:"expectedCloseDate"`
+	IsStarred         bool       `json:"isStarred"`
 	Position          float64    `json:"position"`
 	Remark            *string    `json:"remark"`
 	CreatedAt         time.Time  `json:"createdAt"`
@@ -64,17 +65,8 @@ type store struct {
 	pool *pgxpool.Pool
 }
 
-// This deployment's deals table names things differently from the original
-// model: notes rather than description, owner_id into profiles rather than
-// owner_user_id into users, primary_contact_id rather than contact_id, and a
-// company link rather than an account one. dealColumns maps those onto the
-// scan positions scanDeal already reads, so the Go model, the JSON contract and
-// the board component stay unchanged.
-//
-// There is no position column here, so a card's position is derived from its
-// creation order within the stage. Board ordering is therefore stable and
-// meaningful, but a manual reorder inside a column cannot be persisted — see
-// move.
+// Deal ordering persists per stage via deals.is_starred (priority floats to the
+// top) and deals.position (manual order within each priority group).
 const dealColumns = `
 	d.id::text, d.title,
 	d.notes                    AS description,
@@ -94,7 +86,8 @@ const dealColumns = `
 	COALESCE((SELECT array_agg(dl.location_id::text ORDER BY dl.position, dl.created_at)
 	            FROM deal_locations dl WHERE dl.deal_id = d.id), '{}') AS location_ids,
 	d.expected_close_date,
-	(row_number() OVER (PARTITION BY d.stage ORDER BY d.created_at, d.id) * 1000)::float8,
+	d.is_starred,
+	d.position::float8,
 	d.created_at, d.updated_at`
 
 const dealFrom = `
@@ -108,7 +101,7 @@ func (s *store) board(ctx context.Context, _ string, limit int) ([]Deal, error) 
 	rows, err := s.pool.Query(ctx,
 		`SELECT `+dealColumns+dealFrom+
 			`WHERE d.deleted_at IS NULL
-			 ORDER BY d.stage, d.created_at, d.id
+			 ORDER BY d.stage, d.is_starred DESC, d.position ASC, d.created_at ASC, d.id ASC
 			 LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -140,12 +133,16 @@ func (s *store) create(ctx context.Context, orgID string, in Input) (Deal, error
 		`INSERT INTO deals
 		   (title, notes, amount, stage, owner_id, primary_contact_id,
 		    account_id, lead_id, expected_close_date,
-		    total_cameras, location, products)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		    total_cameras, location, products, is_starred, position)
+		 VALUES (
+		    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+		    COALESCE($13, false),
+		    COALESCE((SELECT MAX(position) FROM deals WHERE stage = $4 AND deleted_at IS NULL), 0) + 1000
+		 )
 		 RETURNING id::text`,
 		in.Title, in.Description, in.Amount, in.Stage, in.OwnerUserID,
 		in.ContactID, in.AccountID, in.LeadID, in.ExpectedCloseDate,
-		in.TotalCameras, in.Location, in.Products,
+		in.TotalCameras, in.Location, in.Products, in.IsStarred,
 	).Scan(&id)
 	if err != nil {
 		return Deal{}, translate(err)
@@ -245,11 +242,13 @@ func (s *store) update(ctx context.Context, orgID, id string, in Input) (Deal, e
 		 SET title = $2, notes = $3, amount = $4, stage = $5,
 		     owner_id = $6, primary_contact_id = $7, account_id = $8,
 		     expected_close_date = $9, total_cameras = $10, location = $11,
-		     products = $12, lead_id = $13, updated_at = now()
+		     products = $12, lead_id = $13,
+		     is_starred = COALESCE($14, is_starred),
+		     updated_at = now()
 		 WHERE id = $1 AND deleted_at IS NULL`,
 		id, in.Title, in.Description, in.Amount, in.Stage,
 		in.OwnerUserID, in.ContactID, in.AccountID, in.ExpectedCloseDate,
-		in.TotalCameras, in.Location, in.Products, in.LeadID)
+		in.TotalCameras, in.Location, in.Products, in.LeadID, in.IsStarred)
 	if err != nil {
 		return Deal{}, translate(err)
 	}
@@ -307,34 +306,128 @@ func (s *store) delete(ctx context.Context, _ string, id string) error {
 	return tx.Commit(ctx)
 }
 
-// move changes which column a card sits in.
-//
-// The original implementation also renumbered a position column to honour the
-// drop index. This schema has no such column, so the index is accepted and
-// ignored: dragging a card between columns persists, dragging it within one
-// does not survive a reload. Adding a position column is the only way to change
-// that, which would be a schema change rather than a code one.
-// The previous stage is returned alongside the moved deal so callers can say
-// what changed. The CTE reads it in the same statement as the write, which is
-// both one round trip and immune to another move landing in between.
-func (s *store) move(ctx context.Context, orgID, id, stage string, _ int) (Deal, string, error) {
+// setStarred marks or unmarks a deal as a priority card without altering its
+// underlying position, so unstarring drops it back to where it lived.
+func (s *store) setStarred(ctx context.Context, orgID, id string, starred bool) (Deal, error) {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE deals
+		    SET is_starred = $2, updated_at = now()
+		  WHERE id = $1 AND deleted_at IS NULL`,
+		id, starred)
+	if err != nil {
+		return Deal{}, translate(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return Deal{}, ErrNotFound
+	}
+	return s.get(ctx, orgID, id)
+}
+
+// insertIDAt inserts id into siblings at index, clamping to [0, len(siblings)]
+// and treating negative index as "append at end".
+func insertIDAt(siblings []string, id string, index int) []string {
+	pos := index
+	if pos < 0 || pos > len(siblings) {
+		pos = len(siblings)
+	}
+	out := make([]string, 0, len(siblings)+1)
+	out = append(out, siblings[:pos]...)
+	out = append(out, id)
+	out = append(out, siblings[pos:]...)
+	return out
+}
+
+// move changes a deal's column and/or its position within its priority tier.
+// Starred deals stay above unstarred deals in the target column; index is the
+// 0-based slot in the full column and is clamped to the card's own tier.
+func (s *store) move(ctx context.Context, orgID, id, stage string, index int) (Deal, string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Deal{}, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var previous string
-	err := s.pool.QueryRow(ctx,
-		`WITH prev AS (SELECT stage FROM deals WHERE id = $1)
-		 UPDATE deals d
-		    SET stage = $2, updated_at = now()
-		   FROM prev
-		  WHERE d.id = $1 AND d.deleted_at IS NULL
-		 RETURNING prev.stage`, id, stage).Scan(&previous)
+	var isStarred bool
+	err = tx.QueryRow(ctx,
+		`SELECT stage, is_starred FROM deals WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+		id).Scan(&previous, &isStarred)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Deal{}, "", ErrNotFound
 	}
 	if err != nil {
 		return Deal{}, "", translate(err)
 	}
+
+	var starredCount int
+	if !isStarred {
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM deals WHERE stage = $1 AND deleted_at IS NULL AND is_starred = true AND id <> $2`,
+			stage, id).Scan(&starredCount); err != nil {
+			return Deal{}, "", err
+		}
+	}
+
+	rows, err := tx.Query(ctx,
+		`SELECT id::text
+		   FROM deals
+		  WHERE stage = $1 AND deleted_at IS NULL AND is_starred = $2 AND id <> $3
+		  ORDER BY position ASC, created_at ASC, id ASC`,
+		stage, isStarred, id)
+	if err != nil {
+		return Deal{}, "", err
+	}
+	siblings := make([]string, 0, 32)
+	for rows.Next() {
+		var sibID string
+		if err := rows.Scan(&sibID); err != nil {
+			rows.Close()
+			return Deal{}, "", err
+		}
+		siblings = append(siblings, sibID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Deal{}, "", err
+	}
+	rows.Close()
+
+	tierIndex := index
+	if index < 0 {
+		tierIndex = len(siblings)
+	} else if !isStarred {
+		tierIndex = index - starredCount
+		if tierIndex < 0 {
+			tierIndex = 0
+		}
+	}
+
+	ordered := insertIDAt(siblings, id, tierIndex)
+	if _, err := tx.Exec(ctx,
+		`WITH ordered AS (
+		     SELECT v.id::uuid AS id, (v.ord * 1000)::double precision AS pos
+		       FROM unnest($1::text[]) WITH ORDINALITY AS v(id, ord)
+		 )
+		 UPDATE deals d
+		    SET stage = $2,
+		        position = ordered.pos,
+		        updated_at = CASE WHEN d.id = $3::uuid THEN now() ELSE d.updated_at END
+		   FROM ordered
+		  WHERE d.id = ordered.id`,
+		ordered, stage, id); err != nil {
+		return Deal{}, "", translate(err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Deal{}, "", err
+	}
+
 	d, err := s.get(ctx, orgID, id)
 	if err != nil {
 		return Deal{}, "", err
+	}
+	if previous == stage {
+		return d, previous, nil
 	}
 	// Dragging a card into Delivery is the gesture that puts it on the tracker.
 	return d, previous, s.syncDelivery(ctx, orgID, d)
@@ -456,7 +549,7 @@ func scanDeal(row rowScanner) (Deal, error) {
 		&d.OwnerUserID, &d.OwnerName, &d.OwnerEmail,
 		&d.ContactID, &d.ContactName,
 		&d.AccountID, &d.AccountName, &d.LeadID, &d.LeadName, &d.TotalCameras, &d.Location, &d.Products, &d.LocationIDs,
-		&d.ExpectedCloseDate, &d.Position, &d.CreatedAt, &d.UpdatedAt)
+		&d.ExpectedCloseDate, &d.IsStarred, &d.Position, &d.CreatedAt, &d.UpdatedAt)
 	if err != nil {
 		return Deal{}, translate(err)
 	}

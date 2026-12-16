@@ -29,6 +29,7 @@ export interface Deal {
   locationIds: string[];
   products: string | null;
   expectedCloseDate: string | null;
+  isStarred: boolean;
   position: number;
   createdAt: string;
   updatedAt: string;
@@ -70,6 +71,7 @@ export interface DealInput {
   location?: string;
   locationIds?: string[];
   products?: string;
+  isStarred?: boolean;
 }
 
 /**
@@ -100,6 +102,7 @@ export function toDealInput(
     location: deal.location ?? undefined,
     locationIds: deal.locationIds ?? [],
     products: deal.products ?? undefined,
+    isStarred: deal.isStarred,
     ...changes,
   };
 }
@@ -136,5 +139,11 @@ export const dealsApi = {
     apiFetch<Deal>(`${BASE}/${id}/move`, {
       method: "PATCH",
       body: JSON.stringify({ stage, index }),
+    }),
+
+  star: (id: string, isStarred: boolean) =>
+    apiFetch<Deal>(`${BASE}/${id}/star`, {
+      method: "PATCH",
+      body: JSON.stringify({ isStarred }),
     }),
 };

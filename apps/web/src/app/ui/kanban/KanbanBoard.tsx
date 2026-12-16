@@ -11,7 +11,7 @@ import {
   type DragStartEvent,
 } from "@dnd-kit/core";
 import { arrayMove, sortableKeyboardCoordinates } from "@dnd-kit/sortable";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import { KanbanColumn } from "./KanbanColumn";
@@ -44,15 +44,39 @@ interface KanbanBoardProps<T extends KanbanItem> {
   onAdd?: (stage: string) => void;
   /** Right-aligned summary in a column header, e.g. total value. */
   columnSummary?: (items: T[]) => ReactNode;
+  /** Optional priority predicate: matching items float to the top of each column. */
+  isPriority?: (item: T) => boolean;
+  /** Label shown on the dashed divider between priority and remaining items. */
+  priorityDividerLabel?: string;
   addLabel?: string;
 }
 
 type Grouped<T> = Record<string, T[]>;
 
-function group<T extends KanbanItem>(items: T[], columns: readonly KanbanColumnDef[]): Grouped<T> {
+function partitionColumn<T>(items: T[], isPriority?: (item: T) => boolean): T[] {
+  if (!isPriority) return items;
+  const top: T[] = [];
+  const rest: T[] = [];
+  for (const item of items) {
+    if (isPriority(item)) top.push(item);
+    else rest.push(item);
+  }
+  return [...top, ...rest];
+}
+
+function group<T extends KanbanItem>(
+  items: T[],
+  columns: readonly KanbanColumnDef[],
+  isPriority?: (item: T) => boolean,
+): Grouped<T> {
   const out: Grouped<T> = {};
   for (const column of columns) out[column.key] = [];
   for (const item of items) (out[item.stage] ??= []).push(item);
+  if (isPriority) {
+    for (const column of columns) {
+      out[column.key] = partitionColumn(out[column.key], isPriority);
+    }
+  }
   return out;
 }
 
@@ -71,17 +95,20 @@ export function KanbanBoard<T extends KanbanItem>({
   onOpen,
   onAdd,
   columnSummary,
+  isPriority,
+  priorityDividerLabel = "other items below",
   addLabel = "Add",
 }: KanbanBoardProps<T>) {
-  const [board, setBoard] = useState<Grouped<T>>(() => group(items, columns));
+  const [board, setBoard] = useState<Grouped<T>>(() => group(items, columns, isPriority));
   const [activeId, setActiveId] = useState<string | null>(null);
 
   // Local state during a drag, so a background refetch can't yank a card out
   // from under the pointer; re-syncs once the server data settles.
   const dragging = useRef(false);
+  const dragOrigin = useRef<{ stage: string; index: number } | null>(null);
   useEffect(() => {
-    if (!dragging.current) setBoard(group(items, columns));
-  }, [items, columns]);
+    if (!dragging.current) setBoard(group(items, columns, isPriority));
+  }, [items, columns, isPriority]);
 
   const sensors = useSensors(
     // A few pixels of travel before a drag starts, so click-to-open still works.
@@ -108,7 +135,11 @@ export function KanbanBoard<T extends KanbanItem>({
 
   const onDragStart = ({ active }: DragStartEvent) => {
     dragging.current = true;
-    setActiveId(String(active.id));
+    const id = String(active.id);
+    setActiveId(id);
+    const originStage = stageOf(board, id);
+    const originIndex = originStage ? (board[originStage] ?? []).findIndex((i) => i.id === id) : -1;
+    dragOrigin.current = originStage ? { stage: originStage, index: originIndex } : null;
   };
 
   // Fires while hovering a different column: move the card across immediately so
@@ -130,15 +161,17 @@ export function KanbanBoard<T extends KanbanItem>({
       const overIndex = toItems.findIndex((i) => i.id === String(over.id));
       toItems.splice(overIndex >= 0 ? overIndex : toItems.length, 0, { ...moved, stage: to });
 
-      return { ...prev, [from]: fromItems, [to]: toItems };
+      return { ...prev, [from]: fromItems, [to]: partitionColumn(toItems, isPriority) };
     });
   };
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     dragging.current = false;
     setActiveId(null);
+    const origin = dragOrigin.current;
+    dragOrigin.current = null;
     if (!over) {
-      setBoard(group(items, columns));
+      setBoard(group(items, columns, isPriority));
       return;
     }
 
@@ -152,12 +185,16 @@ export function KanbanBoard<T extends KanbanItem>({
 
     let ordered = columnItems;
     if (oldIndex >= 0 && overIndex >= 0 && oldIndex !== overIndex) {
-      ordered = arrayMove(columnItems, oldIndex, overIndex);
+      ordered = partitionColumn(arrayMove(columnItems, oldIndex, overIndex), isPriority);
       setBoard((prev) => ({ ...prev, [stage]: ordered }));
     }
 
     const index = ordered.findIndex((i) => i.id === id);
-    onMove(id, stage, index < 0 ? ordered.length : index);
+    const targetIndex = index < 0 ? ordered.length : index;
+    if (origin && origin.stage === stage && origin.index === targetIndex) {
+      return;
+    }
+    onMove(id, stage, targetIndex);
   };
 
   return (
@@ -169,8 +206,9 @@ export function KanbanBoard<T extends KanbanItem>({
       onDragEnd={onDragEnd}
       onDragCancel={() => {
         dragging.current = false;
+        dragOrigin.current = null;
         setActiveId(null);
-        setBoard(group(items, columns));
+        setBoard(group(items, columns, isPriority));
       }}
     >
       {/* Horizontal scroll rather than squeezing every column onto a phone.
@@ -178,6 +216,9 @@ export function KanbanBoard<T extends KanbanItem>({
       <div className="-mx-md flex gap-md overflow-x-auto px-md pb-sm sm:-mx-lg sm:px-lg">
         {columns.map((column) => {
           const columnItems = board[column.key] ?? [];
+          const firstNonPriority = isPriority
+            ? columnItems.findIndex((i) => !isPriority(i))
+            : -1;
           return (
             <KanbanColumn
               key={column.key}
@@ -188,10 +229,24 @@ export function KanbanBoard<T extends KanbanItem>({
               addLabel={addLabel}
               onAdd={onAdd}
             >
-              {columnItems.map((item) => (
-                <SortableCard key={item.id} id={item.id} stage={column.key} onOpen={() => onOpen(item)}>
-                  {renderCard(item, false)}
-                </SortableCard>
+              {columnItems.map((item, idx) => (
+                <Fragment key={item.id}>
+                  {firstNonPriority > 0 && idx === firstNonPriority && (
+                    <div
+                      className="my-0.5 flex items-center gap-2 select-none"
+                      aria-hidden="true"
+                    >
+                      <span className="flex-1 border-t border-dashed border-fg-subtle/35" />
+                      <span className="text-[10px] font-medium tracking-wide text-fg-subtle">
+                        {priorityDividerLabel}
+                      </span>
+                      <span className="flex-1 border-t border-dashed border-fg-subtle/35" />
+                    </div>
+                  )}
+                  <SortableCard id={item.id} stage={column.key} onOpen={() => onOpen(item)}>
+                    {renderCard(item, false)}
+                  </SortableCard>
+                </Fragment>
               ))}
             </KanbanColumn>
           );
