@@ -107,3 +107,31 @@ func TestNormalizeStage(t *testing.T) {
 		}
 	}
 }
+
+func TestInsertIDAt(t *testing.T) {
+	base := []string{"a", "b", "c"}
+	cases := []struct {
+		name string
+		idx  int
+		want []string
+	}{
+		{"start", 0, []string{"x", "a", "b", "c"}},
+		{"middle", 1, []string{"a", "x", "b", "c"}},
+		{"end", 3, []string{"a", "b", "c", "x"}},
+		{"past end clamped", 99, []string{"a", "b", "c", "x"}},
+		{"negative appends", -1, []string{"a", "b", "c", "x"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := insertIDAt(base, "x", tc.idx)
+			if len(got) != len(tc.want) {
+				t.Fatalf("len = %d, want %d (%v)", len(got), len(tc.want), got)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got[%d] = %q, want %q (full: %v)", i, got[i], tc.want[i], got)
+				}
+			}
+		})
+	}
+}

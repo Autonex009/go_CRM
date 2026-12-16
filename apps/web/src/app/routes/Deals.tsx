@@ -6,7 +6,7 @@ import { DealCard } from "../deals/DealCard";
 import { TrackerTable } from "../delivery/TrackerTable";
 import { DealDialog } from "../deals/DealDialog";
 import { DealWorkDialog } from "../deals/DealWorkDialog";
-import { dealsApi, type Deal, type DealInput } from "../deals/api";
+import { dealsApi, type Board, type Deal, type DealInput } from "../deals/api";
 import { dealTasksApi, type DealTask } from "../deals/tasks";
 import { implementationApi, type Ask, type AskInput } from "../implementation/api";
 import { AskDialog } from "../implementation/AskDialog";
@@ -46,6 +46,8 @@ const SORT_OPTIONS: { key: SortKey; label: string }[] = [
   { key: "closeSoon", label: "Closing soonest" },
   { key: "recent", label: "Recently updated" },
 ];
+
+const isDealPriority = (deal: Deal) => deal.isStarred;
 
 function readCollapsed(): boolean {
   // Wrapped because storage throws outright in some privacy modes, and during
@@ -186,9 +188,8 @@ export default function Deals() {
       ].some((v) => v?.toLowerCase().includes(term));
     });
 
-    if (sortBy === "default") return filtered;
-
     return [...filtered].sort((a, b) => {
+      if (a.isStarred !== b.isStarred) return a.isStarred ? -1 : 1;
       switch (sortBy) {
         case "amountDesc":
           return b.amount - a.amount;
@@ -202,7 +203,8 @@ export default function Deals() {
         case "recent":
           return b.updatedAt.localeCompare(a.updatedAt);
         default:
-          return 0;
+          if (a.position !== b.position) return a.position - b.position;
+          return a.createdAt.localeCompare(b.createdAt);
       }
     });
   }, [allDeals, search, ownerFilter, sortBy]);
@@ -241,16 +243,118 @@ export default function Deals() {
       stage: string;
       index: number;
     }) => dealsApi.move(id, stage as DealStage, index),
-    onError: (err) => {
+    onMutate: async ({ id, stage, index }) => {
+      await queryClient.cancelQueries({ queryKey: ["deals"] });
+      const previous = queryClient.getQueryData<Board>(["deals"]);
+      let previousStage: DealStage | undefined;
+      if (previous) {
+        const moving = previous.deals.find((d) => d.id === id);
+        if (moving) {
+          previousStage = moving.stage;
+          const targetStage = stage as DealStage;
+          const sortTier = (a: Deal, b: Deal) =>
+            a.position !== b.position
+              ? a.position - b.position
+              : a.createdAt.localeCompare(b.createdAt);
+          const starredCount = previous.deals.filter(
+            (d) => d.stage === targetStage && d.id !== id && d.isStarred,
+          ).length;
+          const siblings = previous.deals
+            .filter(
+              (d) =>
+                d.stage === targetStage &&
+                d.id !== id &&
+                d.isStarred === moving.isStarred,
+            )
+            .sort(sortTier);
+          const rawTierIndex = moving.isStarred ? index : index - starredCount;
+          const tierIndex = Math.max(0, Math.min(rawTierIndex, siblings.length));
+          const updatedMoving: Deal = { ...moving, stage: targetStage };
+          const tierOrder = [
+            ...siblings.slice(0, tierIndex),
+            updatedMoving,
+            ...siblings.slice(tierIndex),
+          ];
+          const posById = new Map<string, number>();
+          tierOrder.forEach((d, idx) => posById.set(d.id, (idx + 1) * 1000));
+
+          queryClient.setQueryData<Board>(["deals"], {
+            ...previous,
+            deals: previous.deals.map((d) => {
+              if (d.id === id) {
+                return { ...updatedMoving, position: posById.get(id) ?? d.position };
+              }
+              const nextPos = posById.get(d.id);
+              return nextPos !== undefined ? { ...d, position: nextPos } : d;
+            }),
+          });
+        }
+      }
+      return { previous, previousStage };
+    },
+    onError: (err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["deals"], context.previous);
+      }
       setMoveError(
         err instanceof ApiError ? err.message : "Could not move that deal",
       );
-      // Local state and the server have diverged — the server wins.
-      invalidate();
     },
-    onSuccess: () => {
+    onSuccess: (updatedDeal, _vars, context) => {
       setMoveError(null);
-      invalidate();
+      queryClient.setQueryData<Board>(["deals"], (old) =>
+        old
+          ? {
+              ...old,
+              deals: old.deals.map((d) =>
+                d.id === updatedDeal.id ? updatedDeal : d,
+              ),
+            }
+          : old,
+      );
+      if (context?.previousStage !== updatedDeal.stage) {
+        void queryClient.invalidateQueries({ queryKey: ["delivery"] });
+        void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      }
+    },
+  });
+
+  const toggleStar = useMutation({
+    mutationFn: ({ id, isStarred }: { id: string; isStarred: boolean }) =>
+      dealsApi.star(id, isStarred),
+    onMutate: async ({ id, isStarred }) => {
+      await queryClient.cancelQueries({ queryKey: ["deals"] });
+      const previous = queryClient.getQueryData<Board>(["deals"]);
+      if (previous) {
+        queryClient.setQueryData<Board>(["deals"], {
+          ...previous,
+          deals: previous.deals.map((d) =>
+            d.id === id ? { ...d, isStarred } : d,
+          ),
+        });
+      }
+      return { previous };
+    },
+    onError: (err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(["deals"], context.previous);
+      }
+      setActionError(
+        err instanceof ApiError ? err.message : "Could not update deal priority",
+      );
+    },
+    onSuccess: (updatedDeal) => {
+      setActionError(null);
+      queryClient.setQueryData<Board>(["deals"], (old) =>
+        old
+          ? {
+              ...old,
+              deals: old.deals.map((d) =>
+                d.id === updatedDeal.id ? updatedDeal : d,
+              ),
+            }
+          : old,
+      );
     },
   });
 
@@ -325,6 +429,11 @@ export default function Deals() {
     (task: DealTask) => toggleTask.mutate(task),
     [toggleTask],
   );
+  const onToggleStar = useCallback(
+    (deal: Deal) =>
+      toggleStar.mutate({ id: deal.id, isStarred: !deal.isStarred }),
+    [toggleStar],
+  );
 
   // Completing here and completing on the Actions dashboard are the same call,
   // so the two surfaces can never disagree about an action's status.
@@ -376,6 +485,7 @@ export default function Deals() {
         onAddAsk={onAddAsk}
         onOpenAsk={onOpenAsk}
         onDeleteAsk={deleteAsk}
+        onToggleStar={onToggleStar}
       />
     ),
     [
@@ -387,6 +497,7 @@ export default function Deals() {
       onAddAsk,
       onOpenAsk,
       deleteAsk,
+      onToggleStar,
     ],
   );
   const columnSummary = useCallback(
@@ -542,6 +653,8 @@ export default function Deals() {
                 onOpen={onOpen}
                 onAdd={onAdd}
                 columnSummary={columnSummary}
+                isPriority={isDealPriority}
+                priorityDividerLabel="other deals below"
                 addLabel="Add deal"
               />
             </div>

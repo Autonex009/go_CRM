@@ -42,6 +42,7 @@ func (h *Handler) Routes() chi.Router {
 	r.Delete("/{id}", h.remove)
 	// Separate from PUT: a drag-and-drop is a reorder, not a field edit.
 	r.Patch("/{id}/move", h.move)
+	r.Patch("/{id}/star", h.star)
 	// Card notes autosave on their own route, so PUT never touches them.
 	r.Get("/{id}/notes", h.getNotes)
 	r.Put("/{id}/notes", h.saveNotes)
@@ -112,22 +113,37 @@ func (h *Handler) move(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	activities.Log(ctx, h.pool, activities.Entry{
-		OrgID: middleware.OrgID(ctx), Actor: middleware.UserID(ctx),
-		DealID:  deal.ID,
-		Subject: "Deal moved to " + StageLabel(deal.Stage),
-	})
+	if previous != deal.Stage {
+		activities.Log(ctx, h.pool, activities.Entry{
+			OrgID: middleware.OrgID(ctx), Actor: middleware.UserID(ctx),
+			DealID:  deal.ID,
+			Subject: "Deal moved to " + StageLabel(deal.Stage),
+		})
 
-	// Delivered on a background goroutine: a drag should not wait on SMTP.
-	h.notifier.DealMoved(ctx, middleware.OrgID(ctx), middleware.UserID(ctx), notify.DealMove{
-		DealID:     deal.ID,
-		Title:      deal.Title,
-		FromStage:  previous,
-		ToStage:    deal.Stage,
-		AccountID:  deref(deal.AccountID),
-		Amount:     deal.Amount,
-		StageLabel: StageLabel,
-	})
+		// Delivered on a background goroutine: a drag should not wait on SMTP.
+		h.notifier.DealMoved(ctx, middleware.OrgID(ctx), middleware.UserID(ctx), notify.DealMove{
+			DealID:     deal.ID,
+			Title:      deal.Title,
+			FromStage:  previous,
+			ToStage:    deal.Stage,
+			AccountID:  deref(deal.AccountID),
+			Amount:     deal.Amount,
+			StageLabel: StageLabel,
+		})
+	}
+	httpx.WriteJSON(w, http.StatusOK, deal)
+}
+
+func (h *Handler) star(w http.ResponseWriter, r *http.Request) {
+	var body StarUpdate
+	if !httpx.DecodeJSON(w, r, &body) {
+		return
+	}
+	deal, err := h.svc.SetStarred(r.Context(), middleware.OrgID(r.Context()), chi.URLParam(r, "id"), body.IsStarred)
+	if err != nil {
+		writeErr(w, err, "could not update deal star")
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, deal)
 }
 

@@ -10,6 +10,7 @@ import {
   Plus,
   Wrench,
   ListChecks,
+  Star,
 } from "lucide-react";
 
 import type { Ask } from "../implementation/api";
@@ -39,6 +40,8 @@ interface DealCardProps {
   onOpenAsk?: (deal: Deal, ask: Ask) => void;
   /** Deletes an implementation ask, after its own confirm. */
   onDeleteAsk?: (ask: Ask) => void;
+  /** Toggles priority star on the deal. */
+  onToggleStar?: (deal: Deal) => void;
 }
 
 /**
@@ -108,6 +111,7 @@ export const DealCard = memo(function DealCard({
   onAddAsk,
   onOpenAsk,
   onDeleteAsk,
+  onToggleStar,
 }: DealCardProps) {
   const currency = useCurrency();
   const rawOwner = deal.ownerName?.trim() || deal.ownerEmail;
@@ -139,26 +143,53 @@ export const DealCard = memo(function DealCard({
       ? "border-l-[3px] border-l-amber-500"
       : "";
 
+  const cardBorder = overlay
+    ? "rotate-1 scale-[1.02] border-accent/60 shadow-xl"
+    : deal.isStarred
+      ? "border-amber-400/85 ring-1 ring-amber-400/20 hover:-translate-y-px hover:border-amber-400 hover:shadow-md"
+      : "border-line hover:-translate-y-px hover:border-accent/40 hover:shadow-md";
+
   return (
     <article
-      className={`group/card relative rounded-xl border bg-surface transition-all duration-150 ${edge} ${
-        overlay
-          ? "rotate-1 scale-[1.02] border-accent/60 shadow-xl"
-          : "border-line hover:-translate-y-px hover:border-accent/40 hover:shadow-md"
-      }`}
+      className={`group/card relative rounded-xl border bg-surface transition-all duration-150 ${edge} ${cardBorder}`}
     >
       <div className="p-3.5 pb-2.5">
-        {/* Title and amount. The amount is the one number worth reading from a
-            metre away, so it gets the weight and the title gets the room. */}
-        <div className="flex items-baseline justify-between gap-3">
+        {/* Title, amount, and priority star. */}
+        <div className="flex items-start justify-between gap-2">
           <h4 className="line-clamp-2 text-[13px] font-semibold leading-snug text-fg">
             {cardTitle}
           </h4>
-          {deal.amount > 0 && (
-            <span className="shrink-0 text-sm font-bold tabular-nums tracking-tight text-fg">
-              {formatMoneyCompact(deal.amount, currency)}
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-1">
+            {deal.amount > 0 && (
+              <span className="text-sm font-bold tabular-nums tracking-tight text-fg">
+                {formatMoneyCompact(deal.amount, currency)}
+              </span>
+            )}
+            {onToggleStar && (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleStar(deal);
+                }}
+                aria-label={deal.isStarred ? "Unstar deal" : "Star deal as priority"}
+                aria-pressed={deal.isStarred}
+                title={deal.isStarred ? "Remove priority star" : "Mark as priority"}
+                className={`-mr-1 -mt-0.5 rounded-md p-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 ${
+                  deal.isStarred
+                    ? "text-amber-500 dark:text-amber-400 hover:bg-amber-400/10"
+                    : "text-fg-subtle opacity-60 hover:bg-surface-hover hover:text-amber-500 dark:hover:text-amber-400 hover:opacity-100"
+                }`}
+              >
+                <Star
+                  className={`h-4 w-4 ${
+                    deal.isStarred ? "fill-amber-400/25 text-amber-500 dark:text-amber-400" : ""
+                  }`}
+                />
+              </button>
+            )}
+          </div>
         </div>
 
         {leadName && (
